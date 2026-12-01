@@ -13,6 +13,8 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton(options);
 // SeatStore：进程内唯一权威。注意单例只是"进程内"——权威层只能有一个进程。
 builder.Services.AddSingleton(sp => new SeatStore(sp.GetRequiredService<ServerOptions>().Seats));
+// /api/list?free=1 全量位图快照缓存：按 version + 时间窗节流，避免每请求全量重建。
+builder.Services.AddSingleton<SeatSnapshotCache>();
 
 // 持久化：--persist none 时完全不建库、不注册写入器
 SeatDatabase? db = null;
@@ -64,30 +66,34 @@ app.Logger.LogInformation(
 
 if (options.Verify) SeatSelfCheck.Run(store);
 
-app.MapGet("/api/list", (SeatStore st, HttpRequest req, int? offset, int? limit) =>
+app.MapGet("/api/list", async (SeatStore st, SeatSnapshotCache cache, HttpRequest req, HttpResponse res, int? offset, int? limit) =>
 {
-    // ?free=1：返回「所有可用空座位」的 1-bit 位图（1 = 空闲）。
+    // ?free=1：热路径。返回「所有可用空座位」的原始 1-bit 位图（1 = 空闲）。
     // 压测端拿到后从所有空座中随机挑一个，避免所有用户撞同一个座位。
+    //
+    // 该路径改用 application/octet-stream 直出原始字节（无 base64 / 无 JSON 序列化），
+    // 元数据走 HTTP 头。全量位图由 SeatSnapshotCache 按 version + 时间窗缓存，
+    // 避免每请求 O(座位数) 重建 —— 这是 270 万座 QPS 塌陷的根因。
     // 注意：不能用 bool? 绑定——参数名必须与查询键完全一致，这里键是 free，
     // 故从 HttpRequest 手工解析。
     string? freeFlag = req.Query["free"];
     if (freeFlag is not null && (freeFlag == "1" || freeFlag.Equals("true", StringComparison.OrdinalIgnoreCase)))
     {
-        int n = st.Count;
-        var bitsBuf = new byte[(n + 7) >> 3];
-        int freeCount = st.FillFreeBits(0, n, bitsBuf);
+        // fresh=1：跳过节流强制重建，供压测收尾/基线核对拿到最新位图。
+        bool force = req.Query["fresh"] == "1";
+        SeatSnapshotCache.Snapshot snap = cache.Get(force);
 
-        return Results.Ok(new
-        {
-            total = n,
-            free = freeCount,
-            occupied = n - freeCount,
-            bytes = bitsBuf.Length,
-            bitOrder = "lsb-first",
-            freeBit = 1,
-            version = st.Version,
-            bits = Convert.ToBase64String(bitsBuf)
-        });
+        res.ContentType = "application/octet-stream";
+        res.Headers["X-Seat-Total"] = snap.Total.ToString(CultureInfo.InvariantCulture);
+        res.Headers["X-Seat-Free"] = snap.Free.ToString(CultureInfo.InvariantCulture);
+        res.Headers["X-Seat-Occupied"] = (snap.Total - snap.Free).ToString(CultureInfo.InvariantCulture);
+        res.Headers["X-Seat-Version"] = snap.Version.ToString(CultureInfo.InvariantCulture);
+        res.Headers["X-Seat-Bytes"] = snap.Bits.Length.ToString(CultureInfo.InvariantCulture);
+        res.Headers["X-Seat-BitOrder"] = "lsb-first";
+        res.Headers["X-Seat-FreeBit"] = "1";
+        res.ContentLength = snap.Bits.Length;
+        await res.Body.WriteAsync(snap.Bits, 0, snap.Bits.Length);
+        return Results.Empty;
     }
 
     int off = Math.Clamp(offset ?? 0, 0, st.Count - 1);

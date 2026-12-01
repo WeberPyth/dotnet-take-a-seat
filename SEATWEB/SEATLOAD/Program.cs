@@ -1,8 +1,6 @@
 ﻿using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 // ══════════════════════════════════════════════════════════════════
 // SEATLOAD — 抢座压测控制台
@@ -104,7 +102,7 @@ Log($"flow={(light ? "light (list?free=1 x2)" : skipStatus ? "no-status (list?fr
 int baselineOccupied = 0;
 int totalSeats = 0;
 {
-    var probe = await FetchFreeSeatAsync(CancellationToken.None);
+    var probe = await FetchFreeSeatAsync(CancellationToken.None, fresh: true);
     if (probe is null)
     {
         Log("FATAL: cannot reach /api/list?free=1, aborting");
@@ -167,7 +165,7 @@ progressCts.Cancel();
 ReportProgress();
 
 // ── 最终状态 ─────────────────────────────────────────────────────
-var final = await FetchFreeSeatAsync(CancellationToken.None);
+var final = await FetchFreeSeatAsync(CancellationToken.None, fresh: true);
 int finalOccupied = final?.Occupied ?? -1;
 int finalFree = final?.Free ?? -1;
 
@@ -445,13 +443,20 @@ async Task RunUserAsync(int userId)
 // 辅助
 // ══════════════════════════════════════════════════════════════════
 
-async Task<FreeSeatResponse?> FetchFreeSeatAsync(CancellationToken ct)
+async Task<FreeSeatResponse?> FetchFreeSeatAsync(CancellationToken ct, bool fresh = false)
 {
-    using var resp = await http.GetAsync($"{url}/api/list?free=1", HttpCompletionOption.ResponseHeadersRead, ct);
+    // 热路径改为二进制协议：body 是原始 1-bit 位图，元数据在响应头。
+    string q = fresh ? "/api/list?free=1&fresh=1" : "/api/list?free=1";
+    using var resp = await http.GetAsync($"{url}{q}", HttpCompletionOption.ResponseHeadersRead, ct);
     if (!resp.IsSuccessStatusCode) return null;
 
-    await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-    return await JsonSerializer.DeserializeAsync<FreeSeatResponse>(stream, cancellationToken: ct);
+    int total = (int)(resp.Headers.TryGetValues("X-Seat-Total", out var t) ? long.Parse(t.First()) : 0);
+    int free = (int)(resp.Headers.TryGetValues("X-Seat-Free", out var f) ? long.Parse(f.First()) : 0);
+    int occupied = (int)(resp.Headers.TryGetValues("X-Seat-Occupied", out var o) ? long.Parse(o.First()) : 0);
+    long version = resp.Headers.TryGetValues("X-Seat-Version", out var v) ? long.Parse(v.First()) : 0;
+
+    byte[] bits = await resp.Content.ReadAsByteArrayAsync(ct);
+    return new FreeSeatResponse(total, free, occupied, bits.Length, version, bits);
 }
 
 /// <summary>
@@ -484,10 +489,7 @@ static int PickRandomFreeSeat(FreeSeatResponse resp, Random rng)
 {
     if (resp.Free <= 0) return -1;
 
-    byte[] bits;
-    try { bits = Convert.FromBase64String(resp.Bits); }
-    catch { return -1; }
-
+    byte[] bits = resp.Bits;
     int total = resp.Total;
     if (total <= 0 || bits.Length < (total + 7) >> 3) return -1;
 
@@ -520,12 +522,12 @@ void Log(string message)
 // ══════════════════════════════════════════════════════════════════
 
 sealed record FreeSeatResponse(
-    [property: JsonPropertyName("total")] int Total,
-    [property: JsonPropertyName("free")] int Free,
-    [property: JsonPropertyName("occupied")] int Occupied,
-    [property: JsonPropertyName("bytes")] int Bytes,
-    [property: JsonPropertyName("version")] long Version,
-    [property: JsonPropertyName("bits")] string Bits)
+    int Total,
+    int Free,
+    int Occupied,
+    int Bytes,
+    long Version,
+    byte[] Bits)
 {
     /// <summary>
     /// 位图里没有座位时为 -1，用于兼容旧版「只返回一个座号」的语义。
