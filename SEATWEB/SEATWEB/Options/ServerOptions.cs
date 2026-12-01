@@ -17,7 +17,7 @@ public enum PersistMode
 
 /// <summary>
 /// 启动参数。通过 --key value 形式传入，例如：
-///   SEATWEB.exe --seats 2700000 --persist batched --batch-ms 20 --batch-size 4000
+///   SEATWEB.exe --seats 2700000 --persist batched --batch-ms 50 --batch-size 10000
 /// </summary>
 public sealed class ServerOptions
 {
@@ -40,10 +40,10 @@ public sealed class ServerOptions
     public PersistMode Persist { get; init; } = PersistMode.Batched;
 
     /// <summary>时间窗（毫秒）：首条记录到达后最多等这么久就刷盘。</summary>
-    public int BatchMs { get; init; } = 20;
+    public int BatchMs { get; init; } = 50;
 
     /// <summary>计数窗：攒够这么多条立即刷盘。</summary>
-    public int BatchSize { get; init; } = 4000;
+    public int BatchSize { get; init; } = 10000;
 
     /// <summary>强制清空并重灌座位表。</summary>
     public bool Reseed { get; init; }
@@ -56,8 +56,8 @@ public sealed class ServerOptions
         bool verify = false;
         string dbPath = "seats.db";
         var persist = PersistMode.Batched;
-        int batchMs = 20;
-        int batchSize = 4000;
+        int batchMs = 50;
+        int batchSize = 10000;
         bool reseed = false;
 
         for (int i = 0; i < args.Length; i++)
