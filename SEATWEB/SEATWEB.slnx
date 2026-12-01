@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="SEATWEB/SEATWEB.csproj" />
+  <Project Path="SEATLOAD/SEATLOAD.csproj" />
+</Solution>

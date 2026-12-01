@@ -1,0 +1,494 @@
+﻿using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+// ══════════════════════════════════════════════════════════════════
+// SEATLOAD — 抢座压测控制台
+//
+// 每个用户的行为：
+//   默认：GET /status → GET /api/list?free=1 → sleep(think-ms) → POST /api/lock
+//   -light：GET /api/list?free=1 → GET /api/list?free=1 → sleep → POST /api/lock
+//           （即把首步的 /status 换成第二次空座查询，全程不碰 450KB 的 /status）
+//   --skip-status：只做一次 GET /api/list?free=1 → sleep → POST /api/lock
+//     200 → 抢到，退出
+//     409 → 座位被抢，重新走整个流程
+//     其它 → 记为错误，重新走
+//   无空座 → 全局退出
+//
+// 用法：
+//   SEATLOAD --url http://127.0.0.1:5214 --users 10000 --concurrency 500
+//   SEATLOAD --url http://127.0.0.1:5214 --users 3000000 --concurrency 4000 -light
+// ══════════════════════════════════════════════════════════════════
+
+// ── 参数 ─────────────────────────────────────────────────────────
+var OutLock = new object();
+
+try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
+
+string url = "http://127.0.0.1:5214";
+int users = 10_000;
+int concurrency = 500;
+int thinkMs = 100;
+int maxAttempts = 100;
+int timeoutMs = 10_000;
+int seed = 20261201;
+bool skipStatus = false;
+bool light = false;
+
+for (int i = 0; i < args.Length; i++)
+{
+    string? next = i + 1 < args.Length ? args[i + 1] : null;
+    switch (args[i])
+    {
+        case "--url": url = next ?? url; i++; break;
+        case "--users": users = int.Parse(next!); i++; break;
+        case "--concurrency": concurrency = int.Parse(next!); i++; break;
+        case "--think-ms": thinkMs = int.Parse(next!); i++; break;
+        case "--max-attempts": maxAttempts = int.Parse(next!); i++; break;
+        case "--timeout-ms": timeoutMs = int.Parse(next!); i++; break;
+        case "--seed": seed = int.Parse(next!); i++; break;
+        case "--skip-status": skipStatus = true; break;
+        case "-light":
+        case "--light": light = true; break;
+        case "--help":
+        case "-h":
+            Log("usage: SEATLOAD --url <base> --users <n> --concurrency <n> [--think-ms 100] [--max-attempts 100] [--timeout-ms 10000] [--seed 1] [-light] [--skip-status]");
+            Log("  -light        replace GET /status with a second GET /api/list?free=1 (2 free-seat lookups per attempt)");
+            Log("  --skip-status omit GET /status entirely (1 free-seat lookup per attempt)");
+            return 0;
+        default:
+            Log($"unknown argument: {args[i]} (try --help)");
+            return 2;
+    }
+}
+
+url = url.TrimEnd('/');
+
+// ── 计数器 ───────────────────────────────────────────────────────
+long statusReqs = 0, listReqs = 0, lockReqs = 0;
+long lockOk = 0, conflicts = 0;
+long success = 0, noSeat = 0, gaveUp = 0;
+long completed = 0;
+
+var errors = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+var stop = new CancellationTokenSource();
+
+bool noSeats = false;
+
+void RecordError(string kind) => errors.AddOrUpdate(kind, 1, static (_, v) => v + 1);
+
+// ── HTTP ─────────────────────────────────────────────────────────
+using var handler = new SocketsHttpHandler
+{
+    MaxConnectionsPerServer = 200_000,
+    PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+    AutomaticDecompression = DecompressionMethods.All,
+    ConnectTimeout = TimeSpan.FromSeconds(10),
+    EnableMultipleHttp2Connections = true,
+};
+
+using var http = new HttpClient(handler)
+{
+    Timeout = TimeSpan.FromMilliseconds(timeoutMs),
+    DefaultRequestVersion = HttpVersion.Version11,
+};
+
+// ── 启动信息 ─────────────────────────────────────────────────────
+Log($"SEATLOAD  target={url}");
+Log($"users={users} concurrency={concurrency} think={thinkMs}ms maxAttempts={maxAttempts} timeout={timeoutMs}ms");
+Log($"flow={(light ? "light (list?free=1 x2)" : skipStatus ? "no-status (list?free=1 x1)" : "status + list?free=1")}");
+
+// 基线：记录压测前已占座位数，供超卖核对使用
+int baselineOccupied = 0;
+int totalSeats = 0;
+{
+    var probe = await FetchFreeSeatAsync(CancellationToken.None);
+    if (probe is null)
+    {
+        Log("FATAL: cannot reach /api/list?free=1, aborting");
+        return 2;
+    }
+    baselineOccupied = probe.Occupied;
+    totalSeats = probe.Total;
+    Log($"baseline: total={totalSeats} occupied={baselineOccupied} free={probe.Free}");
+}
+
+// ── 进度报告状态 ─────────────────────────────────────────────────
+int lastDecile = -1;
+var progressLock = new object();
+var sw = Stopwatch.StartNew();
+
+// 独立节流器：按 decile 推进报告，避免突发完成时 10 行挤在同一毫秒
+using var progressCts = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+var progressTask = Task.Run(async () =>
+{
+    while (!progressCts.IsCancellationRequested)
+    {
+        ReportProgress();
+        try { await Task.Delay(100, progressCts.Token); }
+        catch (OperationCanceledException) { break; }
+    }
+});
+
+void ReportProgress()
+{
+    if (users <= 0) return;
+    long done = Interlocked.Read(ref completed);
+    int decile = (int)(done * 10 / users);
+    if (decile <= 0) return;
+    if (decile > 10) decile = 10;
+
+    lock (progressLock)
+    {
+        if (decile <= lastDecile) return;
+        lastDecile = decile;
+
+        long q = Interlocked.Read(ref statusReqs) + Interlocked.Read(ref listReqs) + Interlocked.Read(ref lockReqs);
+        double sec = sw.Elapsed.TotalSeconds;
+        Log($"progress {decile * 10,3}%  completed={done}/{users}  pending={users - done}" +
+            $"  elapsed={sec:F2}s  qps={R(q / Math.Max(sec, 1e-9))}" +
+            $"  ok={Interlocked.Read(ref success)}  no-seat={Interlocked.Read(ref noSeat)}" +
+            $"  err={TotalErrors()}");
+    }
+}
+
+// ── 主循环 ───────────────────────────────────────────────────────
+await Parallel.ForEachAsync(
+    Enumerable.Range(0, users),
+    new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, concurrency) },
+    async (userId, _) => await RunUserAsync(userId));
+
+sw.Stop();
+progressCts.Cancel();
+
+// 收尾：补齐最后一个档位（例如全部完成时还没报到 100%）
+ReportProgress();
+
+// ── 最终状态 ─────────────────────────────────────────────────────
+var final = await FetchFreeSeatAsync(CancellationToken.None);
+int finalOccupied = final?.Occupied ?? -1;
+int finalFree = final?.Free ?? -1;
+
+long totalReqs = statusReqs + listReqs + lockReqs;
+long totalErrors = TotalErrors();
+long expectedOccupied = baselineOccupied + Interlocked.Read(ref success);
+
+// 超卖核对：DB/位图侧占用必须严格等于「基线 + 本次成功数」，
+// 且不能超过座位总数。任何不相等都说明有记录丢失或重复占用。
+bool oversell = final is null
+    || finalOccupied > totalSeats
+    || finalOccupied != expectedOccupied;
+
+// 用户账目必须闭合：抢到的 + 无座的 + 放弃的 == 总用户数
+long accounted = Interlocked.Read(ref success) + Interlocked.Read(ref noSeat) + Interlocked.Read(ref gaveUp);
+bool usersBalanced = accounted == users;
+
+bool allGotSeat = Interlocked.Read(ref success) == users;
+
+// ── 报告 ─────────────────────────────────────────────────────────
+Log("");
+Log("════════════════════ RESULT ════════════════");
+Log($"total time        : {sw.Elapsed.TotalSeconds:F3} s");
+Log($"seats             : total={totalSeats}  occupied={finalOccupied}  free={finalFree}"
+    + $"  (baseline={baselineOccupied}  claimed={success})");
+Log($"users             : {users}");
+Log($"  got seat        : {success}");
+Log($"  no seat left    : {noSeat}");
+Log($"  gave up         : {gaveUp}   (exhausted max-attempts={maxAttempts})");
+Log($"  accounted       : {accounted}/{users}  ({(usersBalanced ? "balanced" : "MISMATCH")})");
+Log($"  all users seated: {(allGotSeat ? "YES" : "NO")}");
+Log($"qps (all reqs)    : {R(totalReqs / Math.Max(sw.Elapsed.TotalSeconds, 1e-9))}"
+    + $"   [status={statusReqs} list={listReqs} lock={lockReqs}]");
+Log($"tps (lock ok)     : {R(lockOk / Math.Max(sw.Elapsed.TotalSeconds, 1e-9))}");
+Log($"conflicts (409)   : {conflicts}  (not counted as errors)");
+Log($"errors            : {totalErrors}");
+if (!errors.IsEmpty)
+{
+    foreach (var kv in errors.OrderByDescending(k => k.Value))
+        Log($"  - {kv.Key} x {kv.Value}");
+}
+Log($"oversell check    : {(oversell ? "FAIL" : "PASS")}"
+    + $"  (expected={expectedOccupied} actual={finalOccupied} totalSeats={totalSeats})");
+Log($"users balanced    : {(usersBalanced ? "PASS" : "FAIL")}");
+
+int exitCode = (!oversell && totalErrors == 0 && usersBalanced) ? 0 : 1;
+Log($"exit code         : {exitCode}");
+Log("════════════════════════════════════════════");
+
+return exitCode;
+
+// ══════════════════════════════════════════════════════════════════
+// 单个用户：status → list → think → lock，失败重来
+// ══════════════════════════════════════════════════════════════════
+async Task RunUserAsync(int userId)
+{
+    var rng = new Random(unchecked(seed * 31 + userId));
+    long userValue = 1_000_000L + userId;   // 避开 --fill 演示数据的 owner 区间
+
+    try
+    {
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            if (noSeats || stop.IsCancellationRequested)
+            {
+                Interlocked.Increment(ref noSeat);
+                Interlocked.Increment(ref completed);
+                ReportProgress();
+                return;
+            }
+
+            // ① 首步：默认 GET /status；light 模式下换成一次空座查询；--skip-status 则整步跳过
+            FreeSeatResponse? firstLookup = null;
+
+            if (light)
+            {
+                // -light：原本的 /status 换成 GET /api/list?free=1
+                try
+                {
+                    firstLookup = await FetchFreeSeatAsync(stop.Token);
+                    Interlocked.Increment(ref listReqs);
+                }
+                catch (OperationCanceledException) when (noSeats)
+                {
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref listReqs);
+                    RecordError($"list {ex.GetType().Name}");
+                    continue;
+                }
+
+                if (firstLookup is null)
+                {
+                    RecordError("list null");
+                    continue;
+                }
+
+                if (firstLookup.Number < 0)
+                {
+                    noSeats = true;
+                    try { stop.Cancel(); } catch { }
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+            }
+            else if (!skipStatus)
+            {
+                try
+                {
+                    using var statusResp = await http.GetAsync($"{url}/status",
+                        HttpCompletionOption.ResponseHeadersRead, stop.Token);
+                    Interlocked.Increment(ref statusReqs);
+                    if (!statusResp.IsSuccessStatusCode)
+                    {
+                        RecordError($"status HTTP {(int)statusResp.StatusCode}");
+                    }
+                    else
+                    {
+                        await statusResp.Content.CopyToAsync(Stream.Null, stop.Token);
+                    }
+                }
+                catch (OperationCanceledException) when (noSeats)
+                {
+                    // 被全局"无座"信号中断：属于无座退出，不是放弃
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref statusReqs);
+                    RecordError($"status {ex.GetType().Name}");
+                    continue;
+                }
+            }
+
+            // ② GET /api/list?free=1 —— 只取一个空座号，响应体几十字节
+            FreeSeatResponse? freeSeat;
+            try
+            {
+                freeSeat = await FetchFreeSeatAsync(stop.Token);
+                Interlocked.Increment(ref listReqs);
+            }
+            catch (OperationCanceledException) when (noSeats)
+            {
+                Interlocked.Increment(ref noSeat);
+                Interlocked.Increment(ref completed);
+                ReportProgress();
+                return;
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref listReqs);
+                RecordError($"list {ex.GetType().Name}");
+                continue;
+            }
+
+            if (freeSeat is null)
+            {
+                RecordError("list null");
+                continue;
+            }
+
+            if (freeSeat.Number < 0)
+            {
+                noSeats = true;
+                try { stop.Cancel(); } catch { }
+                Interlocked.Increment(ref noSeat);
+                Interlocked.Increment(ref completed);
+                ReportProgress();
+                return;
+            }
+
+            // ③ 模拟用户思考 100ms（这一步是制造真实争用的关键）
+            if (thinkMs > 0)
+            {
+                try { await Task.Delay(thinkMs, stop.Token); }
+                catch (OperationCanceledException) when (noSeats)
+                {
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+            }
+
+            // ④ 使用服务端给出的空座号
+            int seat = freeSeat.Number;
+            _ = rng;   // 保留种子参数以便将来做分布改造
+
+            // ⑤ POST /api/lock
+            HttpStatusCode code;
+            try
+            {
+                using var body = new StringContent(
+                    $"{{\"number\":{seat},\"user\":{userValue}}}",
+                    System.Text.Encoding.UTF8, "application/json");
+                using var lockResp = await http.PostAsync($"{url}/api/lock", body, stop.Token);
+                Interlocked.Increment(ref lockReqs);
+                code = lockResp.StatusCode;
+                await lockResp.Content.CopyToAsync(Stream.Null, stop.Token);
+            }
+            catch (OperationCanceledException) when (noSeats)
+            {
+                // 关键：请求可能已经在服务端生效，只是本地取消。
+                // 绝不能记作 no-seat（那会让 claimed 少算、超卖核对误报 FAIL）。
+                // 用同一 (seat,user) 重发一次：服务端有幂等，成功则返回 200 且 reused=true。
+                if (await ResolveCancelledLockAsync(seat, userValue))
+                {
+                    Interlocked.Increment(ref lockOk);
+                    Interlocked.Increment(ref success);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+
+                // 确认没抢到（座位被别人拿走），按无座退出
+                Interlocked.Increment(ref noSeat);
+                Interlocked.Increment(ref completed);
+                ReportProgress();
+                return;
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref lockReqs);
+                RecordError($"lock {ex.GetType().Name}");
+                continue;
+            }
+
+            if (code == HttpStatusCode.OK)
+            {
+                Interlocked.Increment(ref lockOk);
+                Interlocked.Increment(ref success);
+                Interlocked.Increment(ref completed);
+                ReportProgress();
+                return;
+            }
+
+            if (code == HttpStatusCode.Conflict)   // 409：座位被抢，重来，不算错误
+            {
+                Interlocked.Increment(ref conflicts);
+                continue;
+            }
+
+            RecordError($"lock HTTP {(int)code}");
+        }
+
+        // 超过 maxAttempts 仍未抢到
+        Interlocked.Increment(ref gaveUp);
+        Interlocked.Increment(ref completed);
+        ReportProgress();
+    }
+    catch (Exception ex)
+    {
+        RecordError($"user {ex.GetType().Name}");
+        Interlocked.Increment(ref completed);
+        ReportProgress();
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// 辅助
+// ══════════════════════════════════════════════════════════════════
+
+async Task<FreeSeatResponse?> FetchFreeSeatAsync(CancellationToken ct)
+{
+    using var resp = await http.GetAsync($"{url}/api/list?free=1", HttpCompletionOption.ResponseHeadersRead, ct);
+    if (!resp.IsSuccessStatusCode) return null;
+
+    await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+    return await JsonSerializer.DeserializeAsync<FreeSeatResponse>(stream, cancellationToken: ct);
+}
+
+/// <summary>
+/// 压测结束时本地已取消请求，但服务端可能已经生效。
+/// 用同一个 (seat, user) 重发一次确认：服务端按 owner 幂等，若当初成功则返回 200。
+/// 这一次复核不计入 qps（它是收尾对账，不是压测流量）。
+/// </summary>
+async Task<bool> ResolveCancelledLockAsync(int seat, long user)
+{
+    try
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var body = new StringContent(
+            $"{{\"number\":{seat},\"user\":{user}}}",
+            System.Text.Encoding.UTF8, "application/json");
+        using var resp = await http.PostAsync($"{url}/api/lock", body, cts.Token);
+        return resp.StatusCode == HttpStatusCode.OK;
+    }
+    catch
+    {
+        return false;
+    }
+}
+
+long TotalErrors()
+{
+    long sum = 0;
+    foreach (var kv in errors) sum += kv.Value;
+    return sum;
+}
+
+static string R(double v) => v.ToString("N2");
+
+void Log(string message)
+{
+    lock (OutLock) Console.WriteLine($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}  {message}");
+}
+
+// ══════════════════════════════════════════════════════════════════
+
+sealed record FreeSeatResponse(
+    [property: JsonPropertyName("number")] int Number,
+    [property: JsonPropertyName("free")] int Free,
+    [property: JsonPropertyName("occupied")] int Occupied,
+    [property: JsonPropertyName("total")] int Total);
