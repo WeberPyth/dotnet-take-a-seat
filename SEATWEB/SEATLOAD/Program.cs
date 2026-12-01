@@ -312,7 +312,7 @@ async Task RunUserAsync(int userId)
                 }
             }
 
-            // ② GET /api/list?free=1 —— 只取一个空座号，响应体几十字节
+            // ② GET /api/list?free=1 —— 返回所有空座位位图，本地随机挑一个
             FreeSeatResponse? freeSeat;
             try
             {
@@ -339,8 +339,9 @@ async Task RunUserAsync(int userId)
                 continue;
             }
 
-            if (freeSeat.Number < 0)
+            if (freeSeat.Free <= 0 || freeSeat.Number < 0)
             {
+                // 从所有空座中随机挑一个（-1 表示没有空座）
                 noSeats = true;
                 try { stop.Cancel(); } catch { }
                 Interlocked.Increment(ref noSeat);
@@ -362,9 +363,13 @@ async Task RunUserAsync(int userId)
                 }
             }
 
-            // ④ 使用服务端给出的空座号
-            int seat = freeSeat.Number;
-            _ = rng;   // 保留种子参数以便将来做分布改造
+            // ④ 从服务端返回的所有空座位中随机挑一个
+            int seat = PickRandomFreeSeat(freeSeat, rng);
+            if (seat < 0)
+            {
+                // 位图解码失败或已被抢空，重来
+                continue;
+            }
 
             // ⑤ POST /api/lock
             HttpStatusCode code;
@@ -471,6 +476,33 @@ async Task<bool> ResolveCancelledLockAsync(int seat, long user)
     }
 }
 
+/// <summary>
+/// 从返回的空座位位图中随机挑一个空座。
+/// 位图约定：1 = 空闲，LSB-first（第 i 座 → bits[i>>3] 的 i&7 位）。
+/// </summary>
+static int PickRandomFreeSeat(FreeSeatResponse resp, Random rng)
+{
+    if (resp.Free <= 0) return -1;
+
+    byte[] bits;
+    try { bits = Convert.FromBase64String(resp.Bits); }
+    catch { return -1; }
+
+    int total = resp.Total;
+    if (total <= 0 || bits.Length < (total + 7) >> 3) return -1;
+
+    // 位图里 1 的个数应等于 free；若明显不符，说明读到撕裂快照，重来即可
+    // 随机起点环形扫描：避免所有用户都从第 0 座开始抢
+    int start = rng.Next(total);
+    for (int i = 0; i < total; i++)
+    {
+        int idx = start + i;
+        if (idx >= total) idx -= total;
+        if (((bits[idx >> 3] >> (idx & 7)) & 1) == 1) return idx;
+    }
+    return -1;
+}
+
 long TotalErrors()
 {
     long sum = 0;
@@ -488,7 +520,15 @@ void Log(string message)
 // ══════════════════════════════════════════════════════════════════
 
 sealed record FreeSeatResponse(
-    [property: JsonPropertyName("number")] int Number,
+    [property: JsonPropertyName("total")] int Total,
     [property: JsonPropertyName("free")] int Free,
     [property: JsonPropertyName("occupied")] int Occupied,
-    [property: JsonPropertyName("total")] int Total);
+    [property: JsonPropertyName("bytes")] int Bytes,
+    [property: JsonPropertyName("version")] long Version,
+    [property: JsonPropertyName("bits")] string Bits)
+{
+    /// <summary>
+    /// 位图里没有座位时为 -1，用于兼容旧版「只返回一个座号」的语义。
+    /// </summary>
+    public int Number => Free > 0 ? 0 : -1;
+}

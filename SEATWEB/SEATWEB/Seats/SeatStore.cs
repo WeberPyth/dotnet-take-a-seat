@@ -25,7 +25,6 @@ public sealed class SeatStore
     private long _seq;
     private long _version;
     private long _taken;        // 已占座位数，用于 O(1) 判断「是否还有空座」
-    private long _pickCursor;   // 取空座游标
 
     public SeatStore(int count)
     {
@@ -129,34 +128,6 @@ public sealed class SeatStore
         Interlocked.Increment(ref _taken);
         Interlocked.Increment(ref _version);
         lockId = s;
-    }
-
-    /// <summary>
-    /// 快速取一个空座（不占座）。从游标位置向后环形扫描，找到第一个空闲座位返回其编号。
-    /// 复杂度 O(1) 均摊：游标只会单调向前推进，已占座位不会被重复扫描。
-    /// </summary>
-    /// <returns>空座编号；无空座时返回 -1。</returns>
-    public int PickFree()
-    {
-        long taken = Volatile.Read(ref _taken);
-        if (taken >= _state.Length) return -1;   // 已满，快速失败
-
-        int n = _state.Length;
-        long start = Interlocked.Increment(ref _pickCursor);
-
-        // 从游标处开始向后找；游标每轮都前进，均摊 O(1)。
-        for (int step = 0; step < n; step++)
-        {
-            long idx = (start + step) % n;
-            int i = (int)idx;
-            if (Volatile.Read(ref _state[i]) == 0L)
-            {
-                // 让下一轮从命中位置之后开始，避免每次都从同一处扫
-                Interlocked.Exchange(ref _pickCursor, idx);
-                return i;
-            }
-        }
-        return -1;   // 全满（与 taken 一致，仅并发临界时可能走到）
     }
 
     /// <summary>直接按状态字判定某座位是否空闲（供自检/诊断使用，不用于热路径）。</summary>

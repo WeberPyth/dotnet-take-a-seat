@@ -66,21 +66,28 @@ if (options.Verify) SeatSelfCheck.Run(store);
 
 app.MapGet("/api/list", (SeatStore st, HttpRequest req, int? offset, int? limit) =>
 {
-    // ?free=1：只返回一个空座号，响应体几十字节。
-    // 这是高 QPS 压测的主力路径——450KB 全量位图会让带宽先饱和。
-    // 注意：不能用 bool? freeOnly 绑定——参数名必须与查询键完全一致，
-    // 而这里查询键是 free，故从 HttpRequest 手工解析。
+    // ?free=1：返回「所有可用空座位」的 1-bit 位图（1 = 空闲）。
+    // 压测端拿到后从所有空座中随机挑一个，避免所有用户撞同一个座位。
+    // 注意：不能用 bool? 绑定——参数名必须与查询键完全一致，这里键是 free，
+    // 故从 HttpRequest 手工解析。
     string? freeFlag = req.Query["free"];
     if (freeFlag is not null && (freeFlag == "1" || freeFlag.Equals("true", StringComparison.OrdinalIgnoreCase)))
     {
-        if (st.FreeCount <= 0)
-            return Results.Ok(new { number = -1, free = 0, occupied = st.Taken, total = st.Count, version = st.Version });
+        int n = st.Count;
+        var bitsBuf = new byte[(n + 7) >> 3];
+        int freeCount = st.FillFreeBits(0, n, bitsBuf);
 
-        int seat = st.PickFree();
-        if (seat < 0)
-            return Results.Ok(new { number = -1, free = 0, occupied = st.Taken, total = st.Count, version = st.Version });
-
-        return Results.Ok(new { number = seat, free = st.FreeCount, occupied = st.Taken, total = st.Count, version = st.Version });
+        return Results.Ok(new
+        {
+            total = n,
+            free = freeCount,
+            occupied = n - freeCount,
+            bytes = bitsBuf.Length,
+            bitOrder = "lsb-first",
+            freeBit = 1,
+            version = st.Version,
+            bits = Convert.ToBase64String(bitsBuf)
+        });
     }
 
     int off = Math.Clamp(offset ?? 0, 0, st.Count - 1);
@@ -201,6 +208,9 @@ static (int Cols, int Rows) PickGrid(int total)
 app.MapGet("/status", (SeatStore st) =>
 {
     int n = st.Count;
+
+    // 服务端合成一次 1-bit 位图并转 base64，直接插入模板；
+    // 内联 JS 拿到字符串后解析并绘制 canvas。页面自身不再发起任何请求。
     var buf = new byte[(n + 7) >> 3];
     int free = st.FillFreeBits(0, n, buf);
 

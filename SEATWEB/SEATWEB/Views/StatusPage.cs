@@ -10,7 +10,8 @@ namespace SEATWEB.Views;
 internal static class StatusPage
 {
     /// <summary>
-    /// 静态快照页：座位位图在服务端渲染时一次性内联进 HTML，页面不再发起任何请求。
+    /// 静态快照页：位图 base64 由服务端直接插入模板，内联 JS 解析后一次性绘制 canvas。
+    /// 服务端只做「合成位图 + base64」这一件事，画布构建全部在浏览器侧完成。
     /// </summary>
     internal const string SnapshotTemplate = """
 <!DOCTYPE html>
@@ -34,10 +35,10 @@ internal static class StatusPage
 <script>
 (function(){
   "use strict";
-  var BITS=__BITS__,TOTAL=__TOTAL__,COLS=__COLS__,DOT=__DOT__,GAP=__GAP__,FREE=__FREE__,CELL=DOT+GAP;
+  var BITS=__BITS__,TOTAL=__TOTAL__,COLS=__COLS__,DOT=__DOT__,GAP=__GAP__,CELL=DOT+GAP;
   var FREE_RGB=[46,204,64],USED_RGB=[228,55,55],BG_RGB=[17,17,17];
-
   var flags=null;
+
   function decode(b64){
     var bin=atob(b64),a=new Uint8Array(bin.length);
     for(var i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);
@@ -81,34 +82,13 @@ internal static class StatusPage
     }
   }
 
-  var freeCount=0,usedCount=0;
-  function recount(){
-    freeCount=0;
-    var full=TOTAL>>3;
-    for(var b=0;b<full;b++){
-      var v=flags[b],c=0;
-      while(v){c+=v&1;v>>=1;}
-      freeCount+=c;
-    }
-    for(var i=full<<3;i<TOTAL;i++) if(isFree(i)) freeCount++;
-    usedCount=TOTAL-freeCount;
-  }
-
   try{
     flags=decode(BITS);
     if(flags.length!==Math.ceil(TOTAL/8))throw new Error('bitmap length mismatch');
-    recount();
-    document.getElementById('f').textContent=freeCount.toLocaleString();
-    document.getElementById('u').textContent=usedCount.toLocaleString();
     draw();
   }catch(e){
     document.getElementById('err').textContent='render failed: '+e.message;
   }
-
-  // 供 /statusDynamic 复用渲染逻辑时挂到全局
-  window.SeatMap={draw:draw,decode:decode,setFlags:function(f){flags=f;},recount:recount,
-                  get stats(){return {free:freeCount,used:usedCount,total:TOTAL};},
-                  layout:{total:TOTAL,cols:COLS,dot:DOT,gap:GAP,cell:CELL,rows:rows}};
 })();
 </script>
 </body>
