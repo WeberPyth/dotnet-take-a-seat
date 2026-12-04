@@ -1,8 +1,6 @@
 ﻿using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 // ══════════════════════════════════════════════════════════════════
 // SEATLOAD — 抢座压测控制台
@@ -36,6 +34,7 @@ int timeoutMs = 10_000;
 int seed = 20261201;
 bool skipStatus = false;
 bool light = false;
+bool ultraLight = false;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -52,10 +51,12 @@ for (int i = 0; i < args.Length; i++)
         case "--skip-status": skipStatus = true; break;
         case "-light":
         case "--light": light = true; break;
+        case "--ultra-light": ultraLight = true; light = true; break;
         case "--help":
         case "-h":
-            Log("usage: SEATLOAD --url <base> --users <n> --concurrency <n> [--think-ms 100] [--max-attempts 100] [--timeout-ms 10000] [--seed 1] [-light] [--skip-status]");
+            Log("usage: SEATLOAD --url <base> --users <n> --concurrency <n> [--think-ms 100] [--max-attempts 100] [--timeout-ms 10000] [--seed 1] [-light] [--ultra-light] [--skip-status]");
             Log("  -light        replace GET /status with a second GET /api/list?free=1 (2 free-seat lookups per attempt)");
+            Log("  --ultra-light light flow, but both lookups use &pick=1 (server returns a single seat number)");
             Log("  --skip-status omit GET /status entirely (1 free-seat lookup per attempt)");
             return 0;
         default:
@@ -104,7 +105,7 @@ Log($"flow={(light ? "light (list?free=1 x2)" : skipStatus ? "no-status (list?fr
 int baselineOccupied = 0;
 int totalSeats = 0;
 {
-    var probe = await FetchFreeSeatAsync(CancellationToken.None);
+    using var probe = await FetchFreeSeatAsync(CancellationToken.None, fresh: true);
     if (probe is null)
     {
         Log("FATAL: cannot reach /api/list?free=1, aborting");
@@ -167,9 +168,10 @@ progressCts.Cancel();
 ReportProgress();
 
 // ── 最终状态 ─────────────────────────────────────────────────────
-var final = await FetchFreeSeatAsync(CancellationToken.None);
+var final = await FetchFreeSeatAsync(CancellationToken.None, fresh: true);
 int finalOccupied = final?.Occupied ?? -1;
 int finalFree = final?.Free ?? -1;
+final?.Dispose();
 
 long totalReqs = statusReqs + listReqs + lockReqs;
 long totalErrors = TotalErrors();
@@ -239,10 +241,85 @@ async Task RunUserAsync(int userId)
                 return;
             }
 
-            // ① 首步：默认 GET /status；light 模式下换成一次空座查询；--skip-status 则整步跳过
+            // ① 首步：默认 GET /status；light 模式换成一次空座查询；ultra-light 换成 pick；
+            //    --skip-status 则整步跳过。两个位图响应持有池化缓冲，本轮结束必须归还（见 finally）。
             FreeSeatResponse? firstLookup = null;
+            FreeSeatResponse? freeSeat = null;
+            PickSeatResponse? pickSeat = null;
+            try
+            {
 
-            if (light)
+            if (ultraLight)
+            {
+                // ultra-light 首步：拉一次全量位图但「不保存」——直接读进 Stream.Null 丢弃。
+                // 目的：保持与 light 相同的请求形态（服务端仍要输出全量位图），
+                // 但客户端不分配/不解析/不保留任何缓冲，从而把内存开销降到最低。
+                try
+                {
+                    using var bulk = await http.GetAsync($"{url}/api/list?free=1",
+                        HttpCompletionOption.ResponseHeadersRead, stop.Token);
+                    Interlocked.Increment(ref listReqs);
+
+                    if (!bulk.IsSuccessStatusCode)
+                    {
+                        RecordError($"list HTTP {(int)bulk.StatusCode}");
+                        continue;
+                    }
+
+                    // 读空丢弃：必须读完，否则连接无法复用
+                    await bulk.Content.CopyToAsync(Stream.Null, stop.Token);
+                }
+                catch (OperationCanceledException) when (noSeats)
+                {
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref listReqs);
+                    RecordError($"list {ex.GetType().Name}");
+                    continue;
+                }
+
+                // 第二步才是真正的 pick，逻辑与之前完全一致
+                try
+                {
+                    pickSeat = await FetchPickSeatAsync(stop.Token);
+                    Interlocked.Increment(ref listReqs);
+                }
+                catch (OperationCanceledException) when (noSeats)
+                {
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref listReqs);
+                    RecordError($"list {ex.GetType().Name}");
+                    continue;
+                }
+
+                if (pickSeat is null)
+                {
+                    RecordError("list null");
+                    continue;
+                }
+
+                if (pickSeat.Pick < 0)
+                {
+                    noSeats = true;
+                    try { stop.Cancel(); } catch { }
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+            }
+            else if (light)
             {
                 // -light：原本的 /status 换成 GET /api/list?free=1
                 try
@@ -313,41 +390,44 @@ async Task RunUserAsync(int userId)
             }
 
             // ② GET /api/list?free=1 —— 返回所有空座位位图，本地随机挑一个
-            FreeSeatResponse? freeSeat;
-            try
+            //    ultra-light 下改走 &pick=1，服务端直接回一个座号。
+            if (!ultraLight)
             {
-                freeSeat = await FetchFreeSeatAsync(stop.Token);
-                Interlocked.Increment(ref listReqs);
-            }
-            catch (OperationCanceledException) when (noSeats)
-            {
-                Interlocked.Increment(ref noSeat);
-                Interlocked.Increment(ref completed);
-                ReportProgress();
-                return;
-            }
-            catch (Exception ex)
-            {
-                Interlocked.Increment(ref listReqs);
-                RecordError($"list {ex.GetType().Name}");
-                continue;
-            }
+                try
+                {
+                    freeSeat = await FetchFreeSeatAsync(stop.Token);
+                    Interlocked.Increment(ref listReqs);
+                }
+                catch (OperationCanceledException) when (noSeats)
+                {
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref listReqs);
+                    RecordError($"list {ex.GetType().Name}");
+                    continue;
+                }
 
-            if (freeSeat is null)
-            {
-                RecordError("list null");
-                continue;
-            }
+                if (freeSeat is null)
+                {
+                    RecordError("list null");
+                    continue;
+                }
 
-            if (freeSeat.Free <= 0 || freeSeat.Number < 0)
-            {
-                // 从所有空座中随机挑一个（-1 表示没有空座）
-                noSeats = true;
-                try { stop.Cancel(); } catch { }
-                Interlocked.Increment(ref noSeat);
-                Interlocked.Increment(ref completed);
-                ReportProgress();
-                return;
+                if (freeSeat.Free <= 0 || freeSeat.Number < 0)
+                {
+                    // 从所有空座中随机挑一个（-1 表示没有空座）
+                    noSeats = true;
+                    try { stop.Cancel(); } catch { }
+                    Interlocked.Increment(ref noSeat);
+                    Interlocked.Increment(ref completed);
+                    ReportProgress();
+                    return;
+                }
             }
 
             // ③ 模拟用户思考 100ms（这一步是制造真实争用的关键）
@@ -363,12 +443,20 @@ async Task RunUserAsync(int userId)
                 }
             }
 
-            // ④ 从服务端返回的所有空座位中随机挑一个
-            int seat = PickRandomFreeSeat(freeSeat, rng);
-            if (seat < 0)
+            // ④ 选定座位：ultra-light 用服务端给的座号，其余从位图里随机挑
+            int seat;
+            if (ultraLight)
             {
-                // 位图解码失败或已被抢空，重来
-                continue;
+                seat = pickSeat!.Pick;
+            }
+            else
+            {
+                seat = PickRandomFreeSeat(freeSeat!, rng);
+                if (seat < 0)
+                {
+                    // 位图解码失败或已被抢空，重来
+                    continue;
+                }
             }
 
             // ⑤ POST /api/lock
@@ -426,6 +514,13 @@ async Task RunUserAsync(int userId)
             }
 
             RecordError($"lock HTTP {(int)code}");
+            }
+            finally
+            {
+                // 归还池化缓冲：无论正常结束、continue 还是 return（return 也会经过 finally）。
+                firstLookup?.Dispose();
+                freeSeat?.Dispose();
+            }
         }
 
         // 超过 maxAttempts 仍未抢到
@@ -445,13 +540,57 @@ async Task RunUserAsync(int userId)
 // 辅助
 // ══════════════════════════════════════════════════════════════════
 
-async Task<FreeSeatResponse?> FetchFreeSeatAsync(CancellationToken ct)
+async Task<FreeSeatResponse?> FetchFreeSeatAsync(CancellationToken ct, bool fresh = false)
 {
-    using var resp = await http.GetAsync($"{url}/api/list?free=1", HttpCompletionOption.ResponseHeadersRead, ct);
+    // 热路径改为二进制协议：body 是原始 1-bit 位图，元数据在响应头。
+    string q = fresh ? "/api/list?free=1&fresh=1" : "/api/list?free=1";
+    using var resp = await http.GetAsync($"{url}{q}", HttpCompletionOption.ResponseHeadersRead, ct);
     if (!resp.IsSuccessStatusCode) return null;
 
-    await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-    return await JsonSerializer.DeserializeAsync<FreeSeatResponse>(stream, cancellationToken: ct);
+    int total = (int)(resp.Headers.TryGetValues("X-Seat-Total", out var t) ? long.Parse(t.First()) : 0);
+    int free = (int)(resp.Headers.TryGetValues("X-Seat-Free", out var f) ? long.Parse(f.First()) : 0);
+    int occupied = (int)(resp.Headers.TryGetValues("X-Seat-Occupied", out var o) ? long.Parse(o.First()) : 0);
+    long version = resp.Headers.TryGetValues("X-Seat-Version", out var v) ? long.Parse(v.First()) : 0;
+
+    // 用池化缓冲读取，避免每次分配 337.5 KB 的 LOH 对象。
+    int len = (int)(resp.Content.Headers.ContentLength ?? 0);
+    byte[] bits = System.Buffers.ArrayPool<byte>.Shared.Rent(len > 0 ? len : 1);
+
+    try
+    {
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        await stream.ReadExactlyAsync(bits.AsMemory(0, len), ct);
+    }
+    catch
+    {
+        System.Buffers.ArrayPool<byte>.Shared.Return(bits);
+        throw;
+    }
+
+    return new FreeSeatResponse(total, free, occupied, len, version, bits) { Pooled = true };
+}
+
+/// <summary>
+/// ultra-light：GET /api/list?free=1&amp;pick=1
+/// 服务端只返回一个空座号（放在 X-Seat-Pick 头里），响应体为空。
+/// 拿到的可能是「已被别人抢走」的座位，lock 会返回 409，客户端重试即可。
+/// </summary>
+async Task<PickSeatResponse?> FetchPickSeatAsync(CancellationToken ct)
+{
+    using var resp = await http.GetAsync($"{url}/api/list?free=1&pick=1",
+        HttpCompletionOption.ResponseHeadersRead, ct);
+    if (!resp.IsSuccessStatusCode) return null;
+
+    int total = (int)(resp.Headers.TryGetValues("X-Seat-Total", out var t) ? long.Parse(t.First()) : 0);
+    int free = (int)(resp.Headers.TryGetValues("X-Seat-Free", out var f) ? long.Parse(f.First()) : 0);
+    int occupied = (int)(resp.Headers.TryGetValues("X-Seat-Occupied", out var o) ? long.Parse(o.First()) : 0);
+    long version = resp.Headers.TryGetValues("X-Seat-Version", out var v) ? long.Parse(v.First()) : 0;
+    int pick = (int)(resp.Headers.TryGetValues("X-Seat-Pick", out var p) ? long.Parse(p.First()) : -1);
+
+    // 服务端不返回 body，但必须读空才能复用连接
+    await resp.Content.CopyToAsync(Stream.Null, ct);
+
+    return new PickSeatResponse(total, free, occupied, version, pick);
 }
 
 /// <summary>
@@ -484,10 +623,7 @@ static int PickRandomFreeSeat(FreeSeatResponse resp, Random rng)
 {
     if (resp.Free <= 0) return -1;
 
-    byte[] bits;
-    try { bits = Convert.FromBase64String(resp.Bits); }
-    catch { return -1; }
-
+    byte[] bits = resp.Bits;
     int total = resp.Total;
     if (total <= 0 || bits.Length < (total + 7) >> 3) return -1;
 
@@ -519,16 +655,27 @@ void Log(string message)
 
 // ══════════════════════════════════════════════════════════════════
 
+sealed record PickSeatResponse(int Total, int Free, int Occupied, long Version, int Pick);
+
 sealed record FreeSeatResponse(
-    [property: JsonPropertyName("total")] int Total,
-    [property: JsonPropertyName("free")] int Free,
-    [property: JsonPropertyName("occupied")] int Occupied,
-    [property: JsonPropertyName("bytes")] int Bytes,
-    [property: JsonPropertyName("version")] long Version,
-    [property: JsonPropertyName("bits")] string Bits)
+    int Total,
+    int Free,
+    int Occupied,
+    int Bytes,
+    long Version,
+    byte[] Bits) : IDisposable
 {
     /// <summary>
     /// 位图里没有座位时为 -1，用于兼容旧版「只返回一个座号」的语义。
     /// </summary>
     public int Number => Free > 0 ? 0 : -1;
+
+    /// <summary>池化缓冲是否由本实例持有，需在 Dispose 时归还。</summary>
+    public bool Pooled { get; init; }
+
+    public void Dispose()
+    {
+        if (Pooled && Bits is not null)
+            System.Buffers.ArrayPool<byte>.Shared.Return(Bits);
+    }
 }

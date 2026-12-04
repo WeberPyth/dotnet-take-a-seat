@@ -45,6 +45,13 @@ public sealed class ServerOptions
     /// <summary>计数窗：攒够这么多条立即刷盘。</summary>
     public int BatchSize { get; init; } = 10000;
 
+    /// <summary>
+    /// /api/list 位图快照的最小重建间隔（毫秒）。
+    /// 距上次构建不足该值时直接返回旧快照，避免每请求全量重建位图。
+    /// 调大 = 吞吐更高但快照更旧；调小 = 更实时但重建更频繁。
+    /// </summary>
+    public int SnapshotMs { get; init; } = 50;
+
     /// <summary>强制清空并重灌座位表。</summary>
     public bool Reseed { get; init; }
 
@@ -58,6 +65,7 @@ public sealed class ServerOptions
         var persist = PersistMode.Batched;
         int batchMs = 50;
         int batchSize = 10000;
+        int snapshotMs = 50;
         bool reseed = false;
 
         for (int i = 0; i < args.Length; i++)
@@ -118,6 +126,12 @@ public sealed class ServerOptions
                     i++;
                     break;
 
+                case "--snapshot-ms":
+                    if (!int.TryParse(next, NumberStyles.Integer, CultureInfo.InvariantCulture, out snapshotMs) || snapshotMs <= 0)
+                        throw new ArgumentException("--snapshot-ms 必须是正整数");
+                    i++;
+                    break;
+
                 case "--reseed":
                     reseed = true;
                     break;
@@ -134,6 +148,7 @@ public sealed class ServerOptions
             Persist = persist,
             BatchMs = batchMs,
             BatchSize = batchSize,
+            SnapshotMs = snapshotMs,
             Reseed = reseed,
         };
     }
