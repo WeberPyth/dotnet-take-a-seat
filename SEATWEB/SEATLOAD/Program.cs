@@ -9,6 +9,10 @@ using System.Net;
 //   默认：GET /status → GET /api/list?free=1 → sleep(think-ms) → POST /api/lock
 //   -light：GET /api/list?free=1 → GET /api/list?free=1 → sleep → POST /api/lock
 //           （即把首步的 /status 换成第二次空座查询，全程不碰 450KB 的 /status）
+//   --ultra-light：GET /api/list?free=1（读空丢弃）→ GET /api/list?free=1&pick=1 → sleep → POST /api/lock
+//           （第一步仍让服务端输出全量位图，但客户端不解析、不保留，仅维持请求形态）
+//   --ultra-light-max：GET /api/list?free=1&pick=1 → GET /api/list?free=1&pick=1 → sleep → POST /api/lock
+//           （全程不调用非 pick 的 /api/list，服务端不再输出 337.5 KB 全量位图）
 //   --skip-status：只做一次 GET /api/list?free=1 → sleep → POST /api/lock
 //     200 → 抢到，退出
 //     409 → 座位被抢，重新走整个流程
@@ -18,6 +22,7 @@ using System.Net;
 // 用法：
 //   SEATLOAD --url http://127.0.0.1:5214 --users 10000 --concurrency 500
 //   SEATLOAD --url http://127.0.0.1:5214 --users 3000000 --concurrency 4000 -light
+//   SEATLOAD --url http://127.0.0.1:5214 --users 3000000 --concurrency 4000 --ultra-light-max
 // ══════════════════════════════════════════════════════════════════
 
 // ── 参数 ─────────────────────────────────────────────────────────
@@ -35,6 +40,7 @@ int seed = 20261201;
 bool skipStatus = false;
 bool light = false;
 bool ultraLight = false;
+bool ultraLightMax = false;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -52,12 +58,14 @@ for (int i = 0; i < args.Length; i++)
         case "-light":
         case "--light": light = true; break;
         case "--ultra-light": ultraLight = true; light = true; break;
+        case "--ultra-light-max": ultraLightMax = true; ultraLight = true; light = true; break;
         case "--help":
         case "-h":
-            Log("usage: SEATLOAD --url <base> --users <n> --concurrency <n> [--think-ms 100] [--max-attempts 100] [--timeout-ms 10000] [--seed 1] [-light] [--ultra-light] [--skip-status]");
-            Log("  -light        replace GET /status with a second GET /api/list?free=1 (2 free-seat lookups per attempt)");
-            Log("  --ultra-light light flow, but both lookups use &pick=1 (server returns a single seat number)");
-            Log("  --skip-status omit GET /status entirely (1 free-seat lookup per attempt)");
+            Log("usage: SEATLOAD --url <base> --users <n> --concurrency <n> [--think-ms 100] [--max-attempts 100] [--timeout-ms 10000] [--seed 1] [-light] [--ultra-light] [--ultra-light-max] [--skip-status]");
+            Log("  -light            replace GET /status with a second GET /api/list?free=1 (2 free-seat lookups per attempt)");
+            Log("  --ultra-light     light flow, but the second lookup uses &pick=1 (server returns a single seat number)");
+            Log("  --ultra-light-max ultra-light flow, but BOTH lookups use &pick=1 (never pulls the 337.5 KB bitmap)");
+            Log("  --skip-status     omit GET /status entirely (1 free-seat lookup per attempt)");
             return 0;
         default:
             Log($"unknown argument: {args[i]} (try --help)");
@@ -99,7 +107,7 @@ using var http = new HttpClient(handler)
 // ── 启动信息 ─────────────────────────────────────────────────────
 Log($"SEATLOAD  target={url}");
 Log($"users={users} concurrency={concurrency} think={thinkMs}ms maxAttempts={maxAttempts} timeout={timeoutMs}ms");
-Log($"flow={(light ? "light (list?free=1 x2)" : skipStatus ? "no-status (list?free=1 x1)" : "status + list?free=1")}");
+Log($"flow={FlowName()}");
 
 // 基线：记录压测前已占座位数，供超卖核对使用
 int baselineOccupied = 0;
@@ -241,8 +249,9 @@ async Task RunUserAsync(int userId)
                 return;
             }
 
-            // ① 首步：默认 GET /status；light 模式换成一次空座查询；ultra-light 换成 pick；
-            //    --skip-status 则整步跳过。两个位图响应持有池化缓冲，本轮结束必须归还（见 finally）。
+            // ① 首步：默认 GET /status；light 换成一次空座查询；ultra-light 换成「全量读空 + pick」；
+            //    ultra-light-max 换成「pick + pick」；--skip-status 则整步跳过。
+            //    位图响应持有池化缓冲，本轮结束必须归还（见 finally）。
             FreeSeatResponse? firstLookup = null;
             FreeSeatResponse? freeSeat = null;
             PickSeatResponse? pickSeat = null;
@@ -251,39 +260,84 @@ async Task RunUserAsync(int userId)
 
             if (ultraLight)
             {
-                // ultra-light 首步：拉一次全量位图但「不保存」——直接读进 Stream.Null 丢弃。
-                // 目的：保持与 light 相同的请求形态（服务端仍要输出全量位图），
-                // 但客户端不分配/不解析/不保留任何缓冲，从而把内存开销降到最低。
-                try
+                // ultra-light / ultra-light-max 的第一跳。
+                //   ultra-light    ：拉一次全量位图但「不保存」——直接读进 Stream.Null 丢弃。
+                //                    目的：保持与 light 相同的请求形态（服务端仍要输出全量位图），
+                //                    但客户端不分配/不解析/不保留任何缓冲，从而把内存开销降到最低。
+                //   ultra-light-max：改走 &pick=1，服务端只回一个座号（放在响应头），
+                //                    不再输出 337.5 KB 全量位图，环回带宽因此降两个数量级。
+                if (ultraLightMax)
                 {
-                    using var bulk = await http.GetAsync($"{url}/api/list?free=1",
-                        HttpCompletionOption.ResponseHeadersRead, stop.Token);
-                    Interlocked.Increment(ref listReqs);
-
-                    if (!bulk.IsSuccessStatusCode)
+                    PickSeatResponse? firstPick = null;
+                    try
                     {
-                        RecordError($"list HTTP {(int)bulk.StatusCode}");
+                        firstPick = await FetchPickSeatAsync(stop.Token);
+                        Interlocked.Increment(ref listReqs);
+                    }
+                    catch (OperationCanceledException) when (noSeats)
+                    {
+                        Interlocked.Increment(ref noSeat);
+                        Interlocked.Increment(ref completed);
+                        ReportProgress();
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref listReqs);
+                        RecordError($"list {ex.GetType().Name}");
                         continue;
                     }
 
-                    // 读空丢弃：必须读完，否则连接无法复用
-                    await bulk.Content.CopyToAsync(Stream.Null, stop.Token);
+                    if (firstPick is null)
+                    {
+                        RecordError("list null");
+                        continue;
+                    }
+
+                    // 首跳已无空座：不必再发第二跳
+                    if (firstPick.Pick < 0)
+                    {
+                        noSeats = true;
+                        try { stop.Cancel(); } catch { }
+                        Interlocked.Increment(ref noSeat);
+                        Interlocked.Increment(ref completed);
+                        ReportProgress();
+                        return;
+                    }
                 }
-                catch (OperationCanceledException) when (noSeats)
+                else
                 {
-                    Interlocked.Increment(ref noSeat);
-                    Interlocked.Increment(ref completed);
-                    ReportProgress();
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    Interlocked.Increment(ref listReqs);
-                    RecordError($"list {ex.GetType().Name}");
-                    continue;
+                    try
+                    {
+                        using var bulk = await http.GetAsync($"{url}/api/list?free=1",
+                            HttpCompletionOption.ResponseHeadersRead, stop.Token);
+                        Interlocked.Increment(ref listReqs);
+
+                        if (!bulk.IsSuccessStatusCode)
+                        {
+                            RecordError($"list HTTP {(int)bulk.StatusCode}");
+                            continue;
+                        }
+
+                        // 读空丢弃：必须读完，否则连接无法复用
+                        await bulk.Content.CopyToAsync(Stream.Null, stop.Token);
+                    }
+                    catch (OperationCanceledException) when (noSeats)
+                    {
+                        Interlocked.Increment(ref noSeat);
+                        Interlocked.Increment(ref completed);
+                        ReportProgress();
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref listReqs);
+                        RecordError($"list {ex.GetType().Name}");
+                        continue;
+                    }
                 }
 
-                // 第二步才是真正的 pick，逻辑与之前完全一致
+                // 第二跳始终是真正的 pick，取到的座号用于 ⑤ 的 /api/lock
                 try
                 {
                     pickSeat = await FetchPickSeatAsync(stop.Token);
@@ -647,6 +701,15 @@ long TotalErrors()
 }
 
 static string R(double v) => v.ToString("N2");
+
+// 供启动日志使用的流量形态标签。必须按「最具体 → 最宽泛」的顺序判断：
+// ultraLight / ultraLightMax 都会把 light 置为 true，先判 light 会误报。
+string FlowName() =>
+    ultraLightMax ? "ultra-light-max (list?free=1&pick=1 x2)"
+    : ultraLight ? "ultra-light (list?free=1 discard + list?free=1&pick=1)"
+    : light ? "light (list?free=1 x2)"
+    : skipStatus ? "no-status (list?free=1 x1)"
+    : "status + list?free=1";
 
 void Log(string message)
 {

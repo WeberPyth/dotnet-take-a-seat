@@ -1,0 +1,33 @@
+2026-12-04 18:27:58.626  SEATLOAD  target=http://127.0.0.1:5214
+2026-12-04 18:27:58.629  users=100000 concurrency=3000 think=20ms maxAttempts=50 timeout=10000ms
+2026-12-04 18:27:58.629  flow=light (list?free=1 x2)
+2026-12-04 18:27:58.686  baseline: total=2700000 occupied=0 free=2700000
+2026-12-04 18:28:00.507  progress  10%  completed=10000/100000  pending=90000  elapsed=1.82s  qps=18,903.29  ok=10022  no-seat=0  err=0
+2026-12-04 18:28:01.721  progress  20%  completed=20000/100000  pending=80000  elapsed=3.04s  qps=20,566.52  ok=20000  no-seat=0  err=0
+2026-12-04 18:28:02.997  progress  30%  completed=30000/100000  pending=70000  elapsed=4.31s  qps=21,501.98  ok=30001  no-seat=0  err=0
+2026-12-04 18:28:04.159  progress  40%  completed=40000/100000  pending=60000  elapsed=5.47s  qps=22,527.66  ok=40001  no-seat=0  err=0
+2026-12-04 18:28:05.102  progress  50%  completed=50000/100000  pending=50000  elapsed=6.42s  qps=23,655.87  ok=50001  no-seat=0  err=0
+2026-12-04 18:28:06.254  progress  60%  completed=60000/100000  pending=40000  elapsed=7.57s  qps=24,271.16  ok=60000  no-seat=0  err=0
+2026-12-04 18:28:07.200  progress  70%  completed=70000/100000  pending=30000  elapsed=8.51s  qps=25,083.74  ok=70000  no-seat=0  err=0
+2026-12-04 18:28:08.073  progress  80%  completed=80000/100000  pending=20000  elapsed=9.39s  qps=25,780.88  ok=80001  no-seat=0  err=0
+2026-12-04 18:28:09.155  progress  90%  completed=90000/100000  pending=10000  elapsed=10.47s  qps=26,207.18  ok=90001  no-seat=0  err=0
+2026-12-04 18:28:09.939  progress 100%  completed=100000/100000  pending=0  elapsed=11.25s  qps=26,684.12  ok=100000  no-seat=0  err=0
+2026-12-04 18:28:09.945  
+════════════════════════════════════════════
+2026-12-04 18:28:09.945  total time        : 11.254 s
+2026-12-04 18:28:09.945  seats             : total=2700000  occupied=100000  free=2600000  (baseline=0  claimed=100000)
+2026-12-04 18:28:09.945  users             : 100000
+2026-12-04 18:28:09.945    got seat        : 100000
+2026-12-04 18:28:09.945    no seat left    : 0
+2026-12-04 18:28:09.945    gave up         : 0   (exhausted max-attempts=50)
+2026-12-04 18:28:09.945    accounted       : 100000/100000  (balanced)
+2026-12-04 18:28:09.945    all users seated: YES
+2026-12-04 18:28:09.945  qps (all reqs)    : 26,682.64   [status=0 list=200184 lock=100092]
+2026-12-04 18:28:09.945  tps (lock ok)     : 8,886.04
+2026-12-04 18:28:09.945  conflicts (409)   : 92  (not counted as errors)
+2026-12-04 18:28:09.945  errors            : 0
+2026-12-04 18:28:09.946  oversell check    : PASS  (expected=100000 actual=100000 totalSeats=2700000)
+2026-12-04 18:28:09.946  users balanced    : PASS
+2026-12-04 18:28:09.946  exit code         : 0
+════════════════════════════════════════════
+EXITCODE=0

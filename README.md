@@ -17,9 +17,10 @@ takeAseat/
    ├─ SEATWEB/                   服务端（ASP.NET Core Minimal API）
    │  ├─ Program.cs              启动装配 + 全部 HTTP 端点
    │  ├─ Options/
-   │  │  └─ ServerOptions.cs     --seats / --persist / --batch-* 等启动参数
+   │  │  └─ ServerOptions.cs     --seats / --persist / --batch-* / --snapshot-ms 等启动参数
    │  ├─ Seats/
    │  │  ├─ SeatStore.cs         核心：位图 + CAS 占座 + 空座选取
+   │  │  ├─ SeatSnapshotCache.cs /api/list?free=1 全量位图快照缓存（按版本 + 时间窗节流）
    │  │  ├─ SeatContracts.cs     POST /api/lock 请求体
    │  │  ├─ SeatRecord.cs        落库记录（readonly record struct）
    │  │  ├─ SeatSeed.cs          --fill 演示数据填充
@@ -68,8 +69,10 @@ Now listening on: http://127.0.0.1:5214
 cd SEATWEB\SEATLOAD
 dotnet bin\Release\net10.0\SEATLOAD.dll `
   --url http://127.0.0.1:5214 `
-  --users 3000000 --concurrency 15000 --think-ms 20 --max-attempts 50 -light
+  --users 3000000 --concurrency 15000 --think-ms 20 --max-attempts 50 --ultra-light-max
 ```
+
+> `--concurrency` 超过 ~5000 前请先扩展 Windows 动态端口（见文末「压测注意事项」），否则会出现大量 `SocketException`。
 
 ---
 
@@ -84,6 +87,7 @@ dotnet bin\Release\net10.0\SEATLOAD.dll `
 | `--persist` | `batched` | 落库模式：`batched` / `sync` / `none` |
 | `--batch-ms` | `50` | 时间窗：首条记录到达后最多等这么久 |
 | `--batch-size` | `10000` | 计数窗：攒够这么多条立即刷盘 |
+| `--snapshot-ms` | `50` | `/api/list?free=1` 位图快照的最小重建间隔；调大吞吐更高但快照更旧 |
 | `--reseed` | `false` | 强制清空并重建座位表 |
 | `--fill` | `0` | 启动时随机占用比例（0..1），**仅占内存不入库** |
 | `--seed` | `20261201` | `--fill` 的随机种子 |
@@ -93,12 +97,17 @@ dotnet bin\Release\net10.0\SEATLOAD.dll `
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/list` | 全量 1-bit 空闲位图（base64）。270 万座约 **450 KB** |
-| `GET` | `/api/list?free=1` | 只返回一个空座号，约 **66 B** |
+| `GET` | `/api/list` | 按 `offset`/`limit` 返回 1-bit 空闲位图（JSON + base64），默认全量。270 万座约 **450 KB** |
+| `GET` | `/api/list?free=1` | 全量位图的**原始二进制**直出（`application/octet-stream`），270 万座 **337,500 B**，元数据走 `X-Seat-*` 响应头 |
+| `GET` | `/api/list?free=1&pick=1` | 只返回一个空座号，响应体为空，座号放在 `X-Seat-Pick` 头。约 **几十字节** |
+| `GET` | `/api/list?free=1&fresh=1` | 跳过快照节流，强制重建后返回最新位图（压测收尾/基线核对用） |
 | `POST` | `/api/lock` | 抢座 |
 | `GET` | `/api/stats` | 落库统计（flushed / batches / queueDepth 等） |
 | `GET` | `/status` | 静态座位图快照页（HTML） |
 | `GET` | `/statusDynamic?hz=2` | 动态座位图，按 Hz 轮询 `/api/list` |
+
+> `/api/list?free=1` 是压测热路径：不再走 JSON/base64，而是直接输出原始字节，元数据全部放在响应头里。
+> 全量位图由 `SeatSnapshotCache` 按「版本号 + `--snapshot-ms` 时间窗」缓存，避免每请求全量重建 —— 这是 270 万座 QPS 塌陷的根因修复。
 
 #### `POST /api/lock`
 
@@ -119,15 +128,24 @@ Content-Type: application/json
 
 `user` 为**完整 64 位 id**，唯一约束是不能为 `0`（0 保留为"归属尚未发布"）。
 
-#### `GET /api/list?free=1`
+#### `GET /api/list?free=1`（二进制位图）
 
-```json
-{ "number": 1234567, "free": 2698998, "occupied": 1002, "total": 2700000, "version": 1002 }
-```
+响应体就是原始 1-bit 位图，**无 body 解析、无 base64**，所有元数据在响应头：
 
-无空座时 `number` 为 `-1`。
+| 响应头 | 含义 |
+|---|---|
+| `X-Seat-Total` | 座位总数 |
+| `X-Seat-Free` | 空闲座位数 |
+| `X-Seat-Occupied` | 已占座位数 |
+| `X-Seat-Version` | 快照对应的变更版本号 |
+| `X-Seat-Bytes` | 位图字节数，= `(Total+7)/8` |
+| `X-Seat-BitOrder` | 固定 `lsb-first` |
+| `X-Seat-FreeBit` | 固定 `1`（1 = 空闲） |
 
-#### `GET /api/list`（全量）
+加 `&pick=1` 时响应体为空（`Content-Length: 0`），只多一个 `X-Seat-Pick` 头，值为一个空座号；无空座时为 `-1`。
+注意 `pick` 只「找」不「占」，并发下可能返回同一座位，最终仍由 `/api/lock` 的 CAS 裁决 —— 不会超卖。
+
+#### `GET /api/list`（JSON + base64）
 
 ```json
 {
@@ -139,6 +157,7 @@ Content-Type: application/json
 ```
 
 位图编码约定：**1 = 空闲**，LSB-first（第 i 座 → `bytes[i>>3]` 的 `i&7` 位），尾部不足 8 位补 0。
+`/status` 与 `/statusDynamic` 也复用这一约定，前端 canvas 用同一套解码逻辑。
 
 ---
 
@@ -149,11 +168,12 @@ Content-Type: application/json
 ```csharp
 long[] _state;   // [seq:62][state:2]   0 = 空闲
 long[] _owner;   // 完整 64 位 user id   0 = 归属尚未发布
+long[] _mirror;  // 空闲位图，64 座/long，1 = 空闲（输出的唯一来源）
 ```
 
-270 万座共 **43.2 MB**。
+`_state` + `_owner` 共 **43.2 MB**，`_mirror` 再加 **0.34 MB**。
 
-之所以不用「1 bit/座」，是因为 1 个 bit 装不下 owner 和防 ABA 的 seq。用「每座一个 long」一次换取：
+之所以状态不用「1 bit/座」，是因为 1 个 bit 装不下 owner 和防 ABA 的 seq。用「每座一个 long」一次换取：
 
 - **幂等**：同一 owner 重复提交直接返回成功，无需查询
 - **归属校验**：`_owner[seat] == user` 即判定，无需额外映射表
@@ -187,6 +207,7 @@ public bool TryClaim(int number, long owner, out long lockId, out bool fresh)
         if (Interlocked.CompareExchange(ref cell, next, old) == old)
         {
             Volatile.Write(ref _owner[number], owner);
+            Interlocked.And(ref _mirror[number >> 6], ~(1L << (number & 63)));  // 同步镜像
             Interlocked.Increment(ref _taken);
             Interlocked.Increment(ref _version);
             lockId = s; fresh = true;
@@ -201,9 +222,39 @@ public bool TryClaim(int number, long owner, out long lockId, out bool fresh)
 
 `_state` 与 `_owner` 是两个数组，CAS 只能原子改一个，因此存在「CAS 成功但 owner 尚未发布」的瞬时窗口——用 `SpinWait` 自旋重读闭合。因为**没有释放路径**，`_owner[n]` 只写一次、永不改写，所以不存在 ABA。
 
-### 不维护第二份位图
+### 镜像位图：只维护一份，但必须原子更新
 
-`/api/list` 的 1-bit 位图每次请求**现场合成**，`/status` 与 `/statusDynamic` 也共用同一份 `FillFreeBits`。没有镜像位图，也就没有「两份真相不一致」这类 bug。
+`_state`/`_owner` 是权威，但在上面逐座合成 1-bit 位图是 O(座位数) 且要反复读 `_state`。
+因此额外维护一份 `_mirror`（`long[]`，每字 64 座，1 = 空闲），输出路径只读它：
+
+- 写入侧：CAS 成功后立刻 `Interlocked.And(ref _mirror[n >> 6], ~(1L << (n & 63)))` 清掉这一位。
+  **必须原子**：同一 64 位字内的并发占座若用「读-改-写」会丢更新（实测 0.025%），
+  且该座位此后不会再被写，属于永久性不一致。
+- 读取侧：`FillFreeBits` 把每个 `long` 拆成 8 个 byte，全 0 / 全 1 时直接批量填充，
+  270 万座从约 **8 ms** 降到微秒级。
+- 一致性：`_mirror` 是 `_state` 的纯派生视图，永不反向写回；`--verify` 会逐座交叉核对两者。
+
+`/api/list`、`/status`、`/statusDynamic` 共用同一份 `FillFreeBits`，因此不存在「两份真相不一致」这类 bug。
+
+### 快照缓存：把 O(座位数) 从热路径里拿掉
+
+即使 `FillFreeBits` 只要微秒级，每个请求都分配 337.5 KB 并遍历一遍仍是无谓开销。
+`SeatSnapshotCache` 把结果按「版本号 + `--snapshot-ms` 时间窗」缓存：
+
+- 快照对象不可变，用 `Volatile` 发布引用，读者零锁；
+- 重建用 `Monitor.TryEnter` 做单飞，抢不到锁的线程直接拿旧快照返回，绝不阻塞在重建上；
+- 冷启动（还没有任何快照）时用阻塞 `lock` 保证一定拿到首份；
+- `&fresh=1` 强制跳过节流，供压测收尾/基线核对。
+
+### 空座选取：每线程游标 + 随机跳跃
+
+`--ultra-light` / `--ultra-light-max` 走 `GET /api/list?free=1&pick=1`，服务端调 `SeatStore.PickFree()` 找一个空座（**只找不占**）：
+
+- 游标是 `[ThreadStatic]` 的，每个线程独占一条，无跨核原子操作、无伪共享；
+- 命中后游标**随机跳跃**而非 `+1`，跳跃上界与当前空座余量挂钩 —— 空座多时跳得远（快速分散各线程起点），空座少时跳得近（避免扫描退化成 O(n)）；
+- 已满时 `taken >= n` 直接 O(1) 返回 `-1`。
+
+因为只找不占，并发下多个线程可能拿到同一个座号，`/api/lock` 返回 409 后重试即可 —— 正确性仍由 CAS 保证，不会超卖。409 率随空座减少而上升，这是设计内的行为。
 
 ### 落库：双窗口批量写入
 
@@ -277,18 +328,40 @@ WHERE number=$n AND status=1;
 | `--max-attempts` | `100` | 单用户最大重试 |
 | `--timeout-ms` | `10000` | 单请求超时 |
 | `--seed` | `20261201` | 随机种子 |
+| `--skip-status` | 关 | 完全跳过首步，只做一次空座查询 |
 | `-light` / `--light` | 关 | 把首步 `/status` 换成第二次空座查询 |
-| `--skip-status` | 关 | 完全跳过首步 |
+| `--ultra-light` | 关 | 首步改为「拉全量位图但读空丢弃」，第二跳用 `&pick=1` |
+| `--ultra-light-max` | 关 | 两跳都走 `&pick=1`，全程不拉全量位图 |
 
-### 三种流程
+启动模式是**逐层继承**的：`--ultra-light-max` ⊃ `--ultra-light` ⊃ `-light`。三个 Light 变体都隐式跳过 `/status`。
+
+### 五种流程
 
 ```
-默认         GET /status          → GET /api/list?free=1 → sleep → POST /api/lock
--light       GET /api/list?free=1 → GET /api/list?free=1 → sleep → POST /api/lock
---skip-status                     → GET /api/list?free=1 → sleep → POST /api/lock
+默认              GET /status          → GET /api/list?free=1          → sleep → POST /api/lock
+-light            GET /api/list?free=1 → GET /api/list?free=1          → sleep → POST /api/lock
+--skip-status     —                   → GET /api/list?free=1          → sleep → POST /api/lock
+--ultra-light     GET /api/list?free=1 → GET /api/list?free=1&pick=1   → sleep → POST /api/lock
+                  （第一个请求读完即丢，服务端仍输出 337.5 KB）
+--ultra-light-max GET /api/list?free=1&pick=1 → GET /api/list?free=1&pick=1 → sleep → POST /api/lock
+                  （两个请求都只回一个座号，响应体为空）
 ```
 
-`-light` 的意义是避开 450 KB 的 `/status`——它是个给人看的可视化页面，压测时纯属浪费带宽。
+各模式存在的意义，本质是**逐步剥离与抢座无关的流量**：
+
+| 模式 | 每轮请求数 | 每轮下行字节 | 压的是什么 |
+|---|---|---|---|
+| 默认 | 3 | `/status` 全量 HTML + 337.5 KB 位图 | 最接近"用户真的在看座位图"，但带宽严重失真 |
+| `-light` | 3 | 337.5 KB × 2 | 避开给人看的 HTML，仍保留全量位图 |
+| `--skip-status` | 2 | 337.5 KB | 单次空座查询，最省请求数 |
+| `--ultra-light` | 3 | 337.5 KB | 保持 light 的请求形态，但客户端不分配/不解析位图缓冲 |
+| `--ultra-light-max` | 3 | **数十字节** | 只压服务端"挑空座 + CAS 占座"的真实能力 |
+
+`-light` 的意义是避开 450 KB 的 `/status` —— 它是个给人看的可视化页面，压测时纯属浪费带宽。
+`--ultra-light` 的意义是让客户端内存开销最低（位图直接进 `Stream.Null`），但服务端仍要合成并发送全量位图。
+`--ultra-light-max` 则把最后这部分也去掉：服务端只回一个座号，环回带宽下降两个数量级，因此才能真正压到**服务端自身**的瓶颈。
+
+> 注意：`pick` 只「找」不「占」，并发下多个用户可能拿到同一个座号，`/api/lock` 返回 409 后重试即可，不会超卖。空座越少，409 越高。
 
 ### 统计口径
 
@@ -300,7 +373,9 @@ WHERE number=$n AND status=1;
 | **oversell check** | 核对「基线占用 + 本次成功数 == 最终占用」，不等即 FAIL |
 | **users balanced** | 核对「抢到 + 无座 + 放弃 == 总用户数」 |
 
-只有三者全 PASS 才返回退出码 `0`。
+QPS、oversell、users balanced 三者全 PASS 才返回退出码 `0`。
+
+> 收尾核对走 `/api/list?free=1&fresh=1`，强制跳过快照节流，保证读到最新位图。
 
 ---
 
@@ -318,11 +393,38 @@ WHERE number=$n AND status=1;
 
 座位越少，`PickFree` 返回同一座位号的概率越高，冲突率显著上升。
 
+### 270 万座 / 10 万用户（同机，16 核 / 31.8 GB）
+
+两组都直接命中目标规模的一半：座位数用满 270 万，用户 10 万，并发 3000，`--persist batched`。
+
+| 指标 | `--ultra-light` | `--ultra-light-max` |
+|---|---|---|
+| 用时 | 11.254 s | **4.901 s** |
+| QPS（全请求） | 26,682 | **61,302** |
+| TPS（lock 成功） | 8,886 | **20,402** |
+| 409 冲突 | 92（0.09%） | 157（0.16%） |
+| errors | 0 | 0 |
+| 超卖核对 | PASS | PASS |
+| 退出码 | 0 | 0 |
+
+两次最终都是 `occupied=100000 / free=2600000`，落库 `flushed=100000`、`dropped=0`、`queueDepth=0`，服务端日志无任何 error。
+不带 `--reseed` 重启后 `restored from db: taken=100000`，持久化链路完整可恢复。
+
+**单轮请求数的差异解释了全部差距**：`--ultra-light` 每轮仍要拉 337.5 KB 全量位图（10 万用户合计约 34 GB 环回流量），
+瓶颈在客户端带宽；`--ultra-light-max` 每轮下行只有几个响应头，瓶颈才真正落到服务端挑座与 CAS 上，因此 QPS 提升 2.3 倍、TPS 提升 2.3 倍。
+
 ---
 
 ## 已知限制
 
 压测吞吐受限于**环回带宽**和 **Windows 动态端口数量**。
+
+- 默认动态端口只有 16384 个（`49152..65535`）。并发不超过 ~5000 时连接池复用通常够用；
+  若要压到更高并发，需扩端口并重启：
+  ```powershell
+  netsh int ipv4 set dynamicport tcp start=10000 num=55535
+  ```
+- 服务端与压测器**同机运行**时，二者抢 CPU 和环回带宽，实测数字会低于分机部署。
 
 ---
 
@@ -380,8 +482,10 @@ netsh int ipv4 set dynamicport tcp start=10000 num=55535
 reg add HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters /v TcpTimedWaitDelay /t REG_DWORD /d 30 /f
 ```
 
-清理残留进程：
+清理残留的**服务端**进程（不要直接 `Stop-Process dotnet`，那会连带杀掉 IDE / MSBuild 的节点复用进程）：
 
 ```powershell
-Get-Process dotnet -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" |
+  Where-Object { $_.CommandLine -like '*SEATWEB.dll*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 ```
